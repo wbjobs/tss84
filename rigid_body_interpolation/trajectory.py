@@ -1,5 +1,5 @@
-from .quaternion import Quaternion, slerp, angular_velocity_from_quaternions
-from .spline import CubicSpline
+from .quaternion import Quaternion, slerp, angular_velocity_from_quaternions, align_quaternion_series
+from .spline import CubicSpline, CatmullRomSpline
 
 
 class Pose:
@@ -33,7 +33,7 @@ class Pose:
 
 
 class Trajectory:
-    def __init__(self, timestamps, poses, bc_type='natural'):
+    def __init__(self, timestamps, poses, bc_type='natural', tension=0.0, use_catmull_rom=True):
         if len(timestamps) < 2:
             raise ValueError("At least 2 timestamps are required")
         if len(timestamps) != len(poses):
@@ -43,16 +43,24 @@ class Trajectory:
         self.poses = poses if isinstance(poses, list) else list(poses)
         self.n = len(timestamps)
         self.bc_type = bc_type
+        self.tension = max(0.0, min(1.0, float(tension)))
+        self.use_catmull_rom = use_catmull_rom
 
         for i in range(1, self.n):
             if self.timestamps[i] <= self.timestamps[i - 1]:
                 raise ValueError("Timestamps must be strictly increasing")
 
         positions = [pose.position for pose in self.poses]
-        self.pos_spline = _PositionSpline(self.timestamps, positions, bc_type=bc_type)
+        self.pos_spline = _PositionSpline(
+            self.timestamps,
+            positions,
+            bc_type=bc_type,
+            tension=self.tension,
+            use_catmull_rom=use_catmull_rom
+        )
 
-        quaternions = [pose.orientation for pose in self.poses]
-        self._quaternions = quaternions
+        raw_quaternions = [pose.orientation for pose in self.poses]
+        self._quaternions = align_quaternion_series(raw_quaternions)
 
     @property
     def t_start(self):
@@ -87,20 +95,26 @@ class Trajectory:
 
     def _get_orientation(self, t):
         if t <= self.timestamps[0]:
-            return Quaternion(self._quaternions[0].w, self._quaternions[0].x,
-                              self._quaternions[0].y, self._quaternions[0].z)
+            return Quaternion(
+                self._quaternions[0].w, self._quaternions[0].x,
+                self._quaternions[0].y, self._quaternions[0].z
+            )
         if t >= self.timestamps[-1]:
-            return Quaternion(self._quaternions[-1].w, self._quaternions[-1].x,
-                              self._quaternions[-1].y, self._quaternions[-1].z)
+            return Quaternion(
+                self._quaternions[-1].w, self._quaternions[-1].x,
+                self._quaternions[-1].y, self._quaternions[-1].z
+            )
 
         i = self._find_segment(t)
         t0 = self.timestamps[i]
         t1 = self.timestamps[i + 1]
         dt = t1 - t0
 
-        if dt < 1e-10:
-            return Quaternion(self._quaternions[i].w, self._quaternions[i].x,
-                              self._quaternions[i].y, self._quaternions[i].z)
+        if dt < 1e-12:
+            return Quaternion(
+                self._quaternions[i].w, self._quaternions[i].x,
+                self._quaternions[i].y, self._quaternions[i].z
+            )
 
         alpha = (t - t0) / dt
         return slerp(self._quaternions[i], self._quaternions[i + 1], alpha)
@@ -111,20 +125,52 @@ class Trajectory:
         return linear_velocity, angular_velocity
 
     def _get_angular_velocity(self, t):
+        if self.n < 2:
+            return [0.0, 0.0, 0.0]
+
         if t <= self.timestamps[0]:
             return self._get_segment_angular_velocity(0)
         if t >= self.timestamps[-1]:
             return self._get_segment_angular_velocity(self.n - 2)
 
         i = self._find_segment(t)
-        return self._get_segment_angular_velocity(i)
+
+        if i == 0 or self.n < 4:
+            return self._get_segment_angular_velocity(0)
+        if i == self.n - 2:
+            return self._get_segment_angular_velocity(self.n - 2)
+
+        omega_prev = self._get_segment_angular_velocity(i - 1)
+        omega_curr = self._get_segment_angular_velocity(i)
+        omega_next = self._get_segment_angular_velocity(i + 1)
+
+        dt_prev = self.timestamps[i] - self.timestamps[i - 1]
+        dt_curr = self.timestamps[i + 1] - self.timestamps[i]
+        dt_total = dt_prev + dt_curr
+
+        if abs(dt_total) < 1e-12:
+            return omega_curr
+
+        local_t = (t - self.timestamps[i]) / dt_curr
+
+        tau = self.tension
+        s = (1.0 - tau) * 0.5
+
+        omega_interp = []
+        for j in range(3):
+            t_val = local_t
+            term1 = (omega_next[j] - omega_curr[j]) * (dt_curr / dt_total) * 2.0
+            term2 = omega_curr[j] - omega_prev[j]
+            omega_j = omega_curr[j] + s * t_val * (1.0 - t_val) * (term1 + term2)
+            omega_interp.append(omega_j)
+        return omega_interp
 
     def _get_segment_angular_velocity(self, i):
         q0 = self._quaternions[i]
         q1 = self._quaternions[i + 1]
         dt = self.timestamps[i + 1] - self.timestamps[i]
 
-        if dt < 1e-10:
+        if dt < 1e-12:
             return [0.0, 0.0, 0.0]
 
         return angular_velocity_from_quaternions(q0, q1, dt)
@@ -138,56 +184,41 @@ class Trajectory:
         if self.n < 3:
             return [0.0, 0.0, 0.0]
 
-        if t <= self.timestamps[0] or t >= self.timestamps[-1]:
+        i = self._find_segment(t)
+        t_seg_start = self.timestamps[i]
+        t_seg_end = self.timestamps[i + 1]
+        dt_seg = t_seg_end - t_seg_start
+
+        if dt_seg < 1e-12:
             return [0.0, 0.0, 0.0]
 
-        i = self._find_segment(t)
+        eps = min(1e-4, dt_seg * 0.01)
 
-        if i == 0:
-            omega_curr = self._get_segment_angular_velocity(0)
-            omega_next = self._get_segment_angular_velocity(1)
-            t_curr = self.timestamps[1]
-            alpha = 0.5
-        elif i == self.n - 2:
-            omega_prev = self._get_segment_angular_velocity(self.n - 3)
-            omega_curr = self._get_segment_angular_velocity(self.n - 2)
-            t_curr = self.timestamps[self.n - 2]
-            alpha = 0.5
+        local_t = t - t_seg_start
+        if local_t < eps:
+            t0 = t_seg_start + eps
+            t1 = t_seg_start + 3 * eps
+        elif local_t > dt_seg - eps:
+            t0 = t_seg_end - 3 * eps
+            t1 = t_seg_end - eps
         else:
-            omega_prev = self._get_segment_angular_velocity(i - 1)
-            omega_curr = self._get_segment_angular_velocity(i)
-            omega_next = self._get_segment_angular_velocity(i + 1)
+            t0 = t - eps
+            t1 = t + eps
 
-            t_prev = self.timestamps[i]
-            t_curr = self.timestamps[i + 1]
-            dt_segment = self.timestamps[i + 1] - self.timestamps[i]
-            alpha = (t - self.timestamps[i]) / dt_segment
+        actual_dt = t1 - t0
+        if actual_dt < 1e-12:
+            return [0.0, 0.0, 0.0]
 
-        if i == 0:
-            dt_total = self.timestamps[2] - self.timestamps[0]
-            return [
-                (omega_next[0] - omega_curr[0]) / dt_total,
-                (omega_next[1] - omega_curr[1]) / dt_total,
-                (omega_next[2] - omega_curr[2]) / dt_total
-            ]
-        elif i == self.n - 2:
-            dt_total = self.timestamps[self.n - 1] - self.timestamps[self.n - 3]
-            return [
-                (omega_curr[0] - omega_prev[0]) / dt_total,
-                (omega_curr[1] - omega_prev[1]) / dt_total,
-                (omega_curr[2] - omega_prev[2]) / dt_total
-            ]
-        else:
-            dt_total = self.timestamps[i + 2] - self.timestamps[i]
-            omega_interp = [
-                omega_prev[j] * (1 - alpha) + omega_next[j] * alpha
-                for j in range(3)
-            ]
-            return [
-                (omega_next[0] - omega_prev[0]) / dt_total,
-                (omega_next[1] - omega_prev[1]) / dt_total,
-                (omega_next[2] - omega_prev[2]) / dt_total
-            ]
+        omega0 = self._get_angular_velocity(t0)
+        omega1 = self._get_angular_velocity(t1)
+
+        max_acc = 1e4
+        result = [
+            max(-max_acc, min(max_acc, (omega1[0] - omega0[0]) / actual_dt)),
+            max(-max_acc, min(max_acc, (omega1[1] - omega0[1]) / actual_dt)),
+            max(-max_acc, min(max_acc, (omega1[2] - omega0[2]) / actual_dt)),
+        ]
+        return result
 
     def __call__(self, t):
         return self.get_pose(t)
@@ -214,17 +245,21 @@ class Trajectory:
 
 
 class _PositionSpline:
-    def __init__(self, timestamps, positions, bc_type='natural'):
+    def __init__(self, timestamps, positions, bc_type='natural', tension=0.0, use_catmull_rom=True):
         self.timestamps = list(timestamps)
         self.bc_type = bc_type
+        self.tension = tension
+        self.use_catmull_rom = use_catmull_rom
 
         x_vals = [p[0] for p in positions]
         y_vals = [p[1] for p in positions]
         z_vals = [p[2] for p in positions]
 
-        self.spline_x = CubicSpline(timestamps, x_vals, bc_type=bc_type)
-        self.spline_y = CubicSpline(timestamps, y_vals, bc_type=bc_type)
-        self.spline_z = CubicSpline(timestamps, z_vals, bc_type=bc_type)
+        spline_cls = CatmullRomSpline if use_catmull_rom else CubicSpline
+
+        self.spline_x = spline_cls(timestamps, x_vals, bc_type=bc_type, tension=tension)
+        self.spline_y = spline_cls(timestamps, y_vals, bc_type=bc_type, tension=tension)
+        self.spline_z = spline_cls(timestamps, z_vals, bc_type=bc_type, tension=tension)
 
     def get_position(self, t):
         return [

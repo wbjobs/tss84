@@ -59,7 +59,7 @@ class Quaternion:
 
     def normalize(self):
         n = self.norm()
-        if n < 1e-10:
+        if n < 1e-12:
             return Quaternion(1.0, 0.0, 0.0, 0.0)
         return Quaternion(self.w / n, self.x / n, self.y / n, self.z / n)
 
@@ -68,7 +68,7 @@ class Quaternion:
 
     def inverse(self):
         n_sq = self.w ** 2 + self.x ** 2 + self.y ** 2 + self.z ** 2
-        if n_sq < 1e-20:
+        if n_sq < 1e-24:
             return Quaternion(1.0, 0.0, 0.0, 0.0)
         return Quaternion(
             self.w / n_sq,
@@ -129,6 +129,9 @@ class Quaternion:
     def to_list(self):
         return [self.w, self.x, self.y, self.z]
 
+    def copy(self):
+        return Quaternion(self.w, self.x, self.y, self.z)
+
     def __repr__(self):
         return f"Quaternion(w={self.w:.6f}, x={self.x:.6f}, y={self.y:.6f}, z={self.z:.6f})"
 
@@ -153,7 +156,7 @@ def slerp(q1, q2, t):
     dot = q1_norm.dot(q2_norm)
 
     if dot < 0.0:
-        q2_norm = -q2_norm
+        q2_norm = Quaternion(-q2_norm.w, -q2_norm.x, -q2_norm.y, -q2_norm.z)
         dot = -dot
 
     if dot > 0.9995:
@@ -165,8 +168,11 @@ def slerp(q1, q2, t):
         )
         return result.normalize()
 
-    theta_0 = math.acos(dot)
+    theta_0 = math.acos(max(-1.0, min(1.0, dot)))
     sin_theta_0 = math.sin(theta_0)
+
+    if sin_theta_0 < 1e-12:
+        return Quaternion(q1_norm.w, q1_norm.x, q1_norm.y, q1_norm.z)
 
     theta = theta_0 * t
     sin_theta = math.sin(theta)
@@ -195,28 +201,74 @@ def quaternion_derivative(q, omega):
 
 
 def angular_velocity_from_quaternions(q1, q2, dt):
-    if dt < 1e-10:
+    if dt < 1e-12:
         return [0.0, 0.0, 0.0]
 
-    q_diff = q2 * q1.conjugate()
+    q1n = q1.normalize()
+    q2n = q2.normalize()
+
+    if q1n.dot(q2n) < 0.0:
+        q2n = Quaternion(-q2n.w, -q2n.x, -q2n.y, -q2n.z)
+
+    q_diff = q2n * q1n.conjugate()
     q_diff = q_diff.normalize()
 
-    angle = 2.0 * math.acos(max(-1.0, min(1.0, q_diff.w)))
-    sin_half = math.sqrt(max(0.0, 1.0 - q_diff.w ** 2))
+    w = max(-1.0, min(1.0, q_diff.w))
+    sin_half_sq = 1.0 - w * w
 
-    if sin_half < 1e-10:
+    if sin_half_sq <= 0.0:
         return [0.0, 0.0, 0.0]
 
-    axis = [q_diff.x / sin_half, q_diff.y / sin_half, q_diff.z / sin_half]
+    sin_half = math.sqrt(sin_half_sq)
+
+    if sin_half < 1e-8:
+        angle = 2.0 * math.sqrt(sin_half_sq)
+        axis_norm_sq = q_diff.x ** 2 + q_diff.y ** 2 + q_diff.z ** 2
+        if axis_norm_sq < 1e-24:
+            return [0.0, 0.0, 0.0]
+        axis_norm = math.sqrt(axis_norm_sq)
+        axis = [q_diff.x / axis_norm, q_diff.y / axis_norm, q_diff.z / axis_norm]
+    else:
+        angle = 2.0 * math.acos(w)
+        axis = [q_diff.x / sin_half, q_diff.y / sin_half, q_diff.z / sin_half]
+
+    max_angle = math.pi
+    if angle > max_angle:
+        angle = angle - 2.0 * math.pi * math.ceil((angle - max_angle) / (2.0 * math.pi))
+
     angular_speed = angle / dt
+
+    max_speed = 1e6
+    if abs(angular_speed) > max_speed:
+        scale = max_speed / abs(angular_speed)
+        angular_speed *= scale
+        axis = [a * 1.0 for a in axis]
 
     return [axis[0] * angular_speed, axis[1] * angular_speed, axis[2] * angular_speed]
 
 
+def align_quaternion_series(quaternions):
+    if len(quaternions) == 0:
+        return []
+
+    aligned = [quaternions[0].normalize().copy()]
+
+    for i in range(1, len(quaternions)):
+        q_curr = quaternions[i].normalize()
+        q_prev = aligned[i - 1]
+
+        if q_prev.dot(q_curr) < 0.0:
+            aligned.append(Quaternion(-q_curr.w, -q_curr.x, -q_curr.y, -q_curr.z))
+        else:
+            aligned.append(q_curr.copy())
+
+    return aligned
+
+
 def squad(q0, q1, q2, q3, t):
-    s1 = squad_auxiliary(q0, q1, q2)
-    s2 = squad_auxiliary(q1, q2, q3)
-    return slerp(slerp(q1, q2, t), slerp(s1, s2, t), 2.0 * t * (1.0 - t))
+    qa = squad_auxiliary(q0, q1, q2)
+    qb = squad_auxiliary(q1, q2, q3)
+    return slerp(slerp(q1, q2, t), slerp(qa, qb, t), 2.0 * t * (1.0 - t))
 
 
 def squad_auxiliary(q0, q1, q2):
@@ -238,7 +290,7 @@ def log_quaternion(q):
     angle = math.acos(max(-1.0, min(1.0, q.w)))
     sin_angle = math.sin(angle)
 
-    if abs(sin_angle) < 1e-10:
+    if abs(sin_angle) < 1e-12:
         return Quaternion(0.0, 0.0, 0.0, 0.0)
 
     scale = angle / sin_angle
@@ -248,7 +300,7 @@ def log_quaternion(q):
 def exp_quaternion(q):
     v_norm = math.sqrt(q.x ** 2 + q.y ** 2 + q.z ** 2)
 
-    if v_norm < 1e-10:
+    if v_norm < 1e-12:
         return Quaternion(math.exp(q.w), 0.0, 0.0, 0.0)
 
     sin_v = math.sin(v_norm)
